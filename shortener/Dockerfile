@@ -30,7 +30,10 @@ LABEL org.opencontainers.image.title="shortener" \
       org.opencontainers.image.source="https://github.com/DverkaSK/mephi-java" \
       org.opencontainers.image.version="${APP_VERSION}"
 
-RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app app \
+# Обновления пакетов Alpine закрывают уязвимости базового образа, уже исправленные в репозитории
+# дистрибутива (их находит сканирование образа Trivy в CI)
+RUN apk upgrade --no-cache \
+    && addgroup -S -g 10001 app && adduser -S -u 10001 -G app app \
     && mkdir /data && chown app:app /data
 
 WORKDIR /app

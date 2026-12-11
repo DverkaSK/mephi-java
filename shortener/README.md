@@ -125,7 +125,7 @@ curl http://localhost:8080/health          # {"status":"UP","version":"1.0.0"}
 [`Dockerfile`](Dockerfile) многоэтапный:
 
 - этап `build` (`eclipse-temurin:21-jdk-noble`): Gradle Wrapper собирает дистрибутив `:shortener:installDist`. Сначала копируются только файлы сборки и lock-файлы, поэтому слой с зависимостями кешируется. Версия передается аргументом `APP_VERSION` и попадает в манифест jar, а оттуда в `/health`;
-- финальный образ (`eclipse-temurin:21-jre-alpine`) содержит только JRE и `build/install/shortener`: jar приложения, jar Jackson и скрипт запуска. Исходники, Gradle и JDK в него не попадают.
+- финальный образ (`eclipse-temurin:21-jre-alpine`) содержит только JRE и `build/install/shortener`: jar приложения, jar Jackson и скрипт запуска. Исходники, Gradle и JDK в него не попадают. Пакеты Alpine обновляются при сборке (`apk upgrade`), чтобы в образ не попадали уже исправленные уязвимости базового образа.
 
 Приложение работает от непривилегированного пользователя с UID 10001, слушает порт 8080 (`EXPOSE 8080`), хранит ссылки в `/data/links.json` (том `/data`). Команда запуска: `ENTRYPOINT ["/app/bin/shortener"]`, `CMD ["serve"]`. `HEALTHCHECK` опрашивает `/health`. По `docker stop` (SIGTERM) сервер завершается корректно.
 
