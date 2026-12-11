@@ -1,0 +1,580 @@
+name: CI/CD
+
+# Репозиторий содержит три модуля; проверки безопасности, сборка и тесты охватывают все,
+# а Docker-образ, публикация и деплой относятся к сервису коротких ссылок (модуль shortener).
+# Поток разработки: изменения приходят через pull request в main.
+#   pull_request -> проверки безопасности, тесты, сборка образа и E2E (без публикации и деплоя)
+#   push в main  -> всё то же + публикация образа sha-<коммит> + деплой на сервер
+#   тег vX.Y.Z   -> всё то же + публикация X.Y.Z, X.Y, latest + деплой релиза
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Новый push в ту же ветку PR отменяет устаревший прогон; прогоны main и тегов доводятся до конца
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/dverkask/mephi-java/shortener
+  LOCAL_IMAGE: shortener:ci
+  JAVA_VERSION: '21'
+  TRIVY_VERSION: v0.77.0
+  GITLEAKS_VERSION: 8.30.1
+
+jobs:
+  # ---------------------------------------------------------------- безопасность
+  secrets-scan:
+    name: Secrets (Gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Gitleaks ${{ env.GITLEAKS_VERSION }}
+        run: |
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfLO "$base/$archive"
+          curl -sSfL "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt" | grep " $archive\$" | sha256sum -c -
+          tar -xzf "$archive" gitleaks
+
+      - name: Scan git history for secrets
+        run: |
+          ./gitleaks git . --redact --verbose \
+            --report-format sarif --report-path gitleaks.sarif --exit-code 1
+
+      - name: Summary
+        if: always()
+        run: |
+          count=$(jq '[.runs[].results[]] | length' gitleaks.sarif 2>/dev/null || echo "?")
+          echo "### Gitleaks: найдено секретов: $count (проверена вся история git)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SARIF to code scanning
+        if: always() && hashFiles('gitleaks.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: security-gitleaks
+          path: gitleaks.sarif
+          if-no-files-found: ignore
+
+  sast:
+    name: SAST (CodeQL)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: java-kotlin
+          build-mode: manual
+          queries: security-extended
+
+      - name: Compile sources
+        run: ./gradlew classes --no-daemon --no-build-cache --rerun-tasks
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: codeql-java
+          output: codeql-results
+
+      - name: Summary and gate
+        run: |
+          sarif=$(ls codeql-results/*.sarif)
+          jq -r '.runs[].results[] | "- `\(.ruleId)` \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine) — \(.message.text | split("\n")[0])"' "$sarif" > findings.md
+          count=$(wc -l < findings.md)
+          {
+            echo "### CodeQL (security-extended): найдено проблем: $count"
+            cat findings.md
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat findings.md
+          high=$(jq '[.runs[] as $run | $run.results[] | select(.level == "error")] | length' "$sarif")
+          if [ "$high" -gt 0 ]; then
+            echo "::error::CodeQL нашёл $high проблем уровня error"
+            exit 1
+          fi
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: security-codeql
+          path: codeql-results/
+          if-no-files-found: ignore
+
+  sca:
+    name: SCA (Trivy, dependencies)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # gradle.lockfile каждого модуля содержит прямые и транзитивные зависимости, Trivy читает их без сборки
+      - name: Scan dependencies (SARIF for code scanning)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          format: sarif
+          output: trivy-deps.sarif
+
+      - name: Scan dependencies (table, fails on HIGH/CRITICAL with fix)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          format: table
+          output: trivy-deps.txt
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          skip-setup-trivy: true
+
+      - name: Summary
+        if: always()
+        run: |
+          cat trivy-deps.txt
+          {
+            echo "### Trivy SCA: зависимости из" ./*/gradle.lockfile
+            echo '```'
+            cat trivy-deps.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SARIF to code scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-deps.sarif
+          category: trivy-dependencies
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: security-trivy-dependencies
+          path: trivy-deps.*
+
+  iac-lint:
+    name: IaC lint (hadolint, ansible-lint)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Lint Dockerfile
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: shortener/Dockerfile
+          failure-threshold: warning
+
+      - name: Lint Ansible playbook
+        uses: ansible/ansible-lint@b5609548ec49df35aabb89b6cb71de8f398cd195 # v26.11.1
+        with:
+          working_directory: shortener/ansible
+          requirements_file: requirements.yml
+          args: deploy.yml
+
+  # ---------------------------------------------------------------- сборка и тесты
+  build-test:
+    name: Build, unit and integration tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      # build всех модулей = компиляция с -Werror, Checkstyle, unit-тесты;
+      # для shortener ещё интеграционные тесты и отчёт покрытия JaCoCo
+      - name: Build and test
+        run: ./gradlew build --no-daemon
+
+      - name: Publish test results
+        if: always()
+        uses: mikepenz/action-junit-report@a16be3a69023e9bd7e748ede768b3282ea7b30ce # v6.7.1
+        with:
+          check_name: Unit and integration tests
+          report_paths: '*/build/test-results/**/TEST-*.xml'
+          detailed_summary: true
+          include_passed: true
+
+      - name: Upload test and coverage reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reports-unit-integration
+          path: |
+            */build/reports/
+            */build/test-results/
+
+  image:
+    name: Docker image, E2E and image scan
+    runs-on: ubuntu-latest
+    needs: build-test
+    permissions:
+      contents: read
+      checks: write
+      security-events: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tags: ${{ steps.meta.outputs.tags }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # Теги: vX.Y.Z -> X.Y.Z, X.Y, latest; любой прогон -> sha-<коммит>; PR -> pr-<номер>.
+      # Версия образа (version) = самый приоритетный тег, она же версия приложения в /health
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=pr
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: shortener/Dockerfile
+          load: true
+          push: false
+          tags: ${{ env.LOCAL_IMAGE }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: APP_VERSION=${{ steps.meta.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Start container from built image
+        run: |
+          docker run -d --name shortener -p 8080:8080 -v e2e-data:/data "$LOCAL_IMAGE"
+          for _ in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' shortener)
+            [ "$status" = healthy ] && break
+            sleep 2
+          done
+          docker ps
+          [ "$status" = healthy ] || { docker logs shortener; exit 1; }
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: E2E scenarios against container
+        run: >-
+          ./gradlew :shortener:e2eTest --no-daemon
+          -Pe2e.baseUrl=http://localhost:8080
+          -Pe2e.expectedVersion=${{ steps.meta.outputs.version }}
+
+      - name: E2E data survives container restart
+        run: |
+          created=$(curl -sSf -H 'Content-Type: application/json' \
+            -d '{"url":"https://example.com/persist","clickLimit":5}' http://localhost:8080/api/links)
+          code=$(jq -r .code <<< "$created")
+          docker restart shortener
+          for _ in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' shortener)" = healthy ] && break
+            sleep 2
+          done
+          location=$(curl -s -o /dev/null -w '%{redirect_url}' "http://localhost:8080/$code")
+          echo "После перезапуска /$code -> $location"
+          [ "$location" = "https://example.com/persist" ]
+
+      - name: Publish E2E results
+        if: always()
+        uses: mikepenz/action-junit-report@a16be3a69023e9bd7e748ede768b3282ea7b30ce # v6.7.1
+        with:
+          check_name: E2E tests (Docker image)
+          report_paths: shortener/build/test-results/e2eTest/TEST-*.xml
+          detailed_summary: true
+          include_passed: true
+
+      - name: Collect container logs
+        if: always()
+        run: docker logs shortener > container.log 2>&1 || true
+
+      - name: Upload E2E reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reports-e2e
+          path: |
+            shortener/build/reports/tests/e2eTest/
+            shortener/build/test-results/e2eTest/
+            container.log
+
+      - name: Scan image (SARIF for code scanning)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          format: sarif
+          output: trivy-image.sarif
+
+      - name: Scan image (table, fails on CRITICAL with fix)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          format: table
+          output: trivy-image.txt
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          skip-setup-trivy: true
+
+      - name: Image scan summary
+        if: always()
+        run: |
+          cat trivy-image.txt || true
+          {
+            echo "### Trivy: сканирование образа ${{ steps.meta.outputs.version }}"
+            echo '```'
+            cat trivy-image.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload image scan SARIF
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - name: Upload image scan reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: security-trivy-image
+          path: trivy-image.*
+          if-no-files-found: ignore
+
+      # Публикуется ровно тот образ, который прошёл E2E и сканирование
+      - name: Save tested image
+        if: github.event_name != 'pull_request'
+        run: docker save "$LOCAL_IMAGE" | gzip > image.tar.gz
+
+      - name: Upload tested image
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker-image
+          path: image.tar.gz
+          retention-days: 1
+
+  # ---------------------------------------------------------------- публикация и деплой
+  publish:
+    name: Publish image to GHCR
+    runs-on: ubuntu-latest
+    needs: [secrets-scan, sast, sca, iac-lint, image]
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Download tested image
+        uses: actions/download-artifact@v8
+        with:
+          name: docker-image
+
+      - name: Load image
+        run: gunzip -c image.tar.gz | docker load
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag and push
+        id: push
+        env:
+          TAGS: ${{ needs.image.outputs.tags }}
+          VERSION: ${{ needs.image.outputs.version }}
+        run: |
+          echo "### Опубликован образ" >> "$GITHUB_STEP_SUMMARY"
+          while read -r tag; do
+            [ -z "$tag" ] && continue
+            docker tag "$LOCAL_IMAGE" "$tag"
+            docker push "$tag"
+            echo "- \`$tag\`" >> "$GITHUB_STEP_SUMMARY"
+          done <<< "$TAGS"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$VERSION")
+          echo "image=$IMAGE:$VERSION" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo
+            echo "Digest: \`$digest\`"
+            echo
+            echo '```bash'
+            echo "docker pull $IMAGE:$VERSION"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy with Ansible
+    runs-on: ubuntu-latest
+    needs: [image, publish]
+    environment: production
+    # Два деплоя на один сервер одновременно не выполняются
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE_TAG: ${{ needs.image.outputs.version }}
+    defaults:
+      run:
+        working-directory: shortener/ansible
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Install Ansible
+        run: |
+          pip install 'ansible-core==2.20.*'
+          ansible-galaxy collection install -r requirements.yml
+
+      # Ключ, адрес и пользователь сервера приходят только из секретов окружения production
+      - name: Configure SSH access and inventory
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf '[app]\nshortener ansible_host=%s ansible_user=%s ansible_port=%s ansible_ssh_private_key_file=~/.ssh/deploy_key\n' \
+            "$DEPLOY_HOST" "$DEPLOY_USER" "${DEPLOY_PORT:-22}" > inventory.ini
+
+      - name: Deploy ${{ env.IMAGE_TAG }}
+        env:
+          REGISTRY_USERNAME: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: ansible-playbook deploy.yml -e "image_tag=$IMAGE_TAG" | tee deploy-run-1.log
+
+      - name: Idempotency check (second run must change nothing)
+        env:
+          REGISTRY_USERNAME: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ansible-playbook deploy.yml -e "image_tag=$IMAGE_TAG" | tee deploy-run-2.log
+          recap=$(grep -E '^shortener +:' deploy-run-2.log)
+          echo "$recap" | grep -Eq 'changed=0 .*failed=0' || {
+            echo "::error::Повторный запуск playbook внёс изменения: $recap"
+            exit 1
+          }
+
+      - name: Smoke test from outside
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          base="http://$DEPLOY_HOST:8080"
+          health=$(curl -sSf --retry 5 --retry-delay 3 --retry-all-errors "$base/health")
+          echo "health: $health"
+          [ "$(jq -r .version <<< "$health")" = "$IMAGE_TAG" ]
+          code=$(curl -sSf -H 'Content-Type: application/json' \
+            -d '{"url":"https://github.com/DverkaSK/mephi-java","clickLimit":1}' "$base/api/links" | jq -r .code)
+          [ "$(curl -s -o /dev/null -w '%{http_code}' "$base/$code")" = 302 ]
+          [ "$(curl -s -o /dev/null -w '%{http_code}' "$base/$code")" = 410 ]
+          echo "Короткая ссылка /$code: 302 при первом переходе, 410 после исчерпания лимита"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Деплой \`$IMAGE:$IMAGE_TAG\`"
+            echo '| Запуск | PLAY RECAP |'
+            echo '|---|---|'
+            for run in 1 2; do
+              recap=$(grep -E '^shortener +:' "deploy-run-$run.log" 2>/dev/null | sed 's/^shortener *: *//; s/  */ /g')
+              echo "| $run | \`${recap:-нет данных}\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Ansible logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: deploy-ansible-logs
+          path: shortener/ansible/deploy-run-*.log
+          if-no-files-found: ignore

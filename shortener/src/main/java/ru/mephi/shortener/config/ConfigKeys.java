@@ -12,10 +12,11 @@ public final class ConfigKeys {
     public static final String MAX_URL_LENGTH = "link.url.max-length";
     public static final String CLEANUP_INTERVAL = "cleanup.interval";
     public static final String STORAGE_FILE = "storage.file";
+    public static final String HTTP_PORT = "http.port";
 
     public static final List<String> ALL = List.of(
             DOMAIN, CODE_LENGTH, LINK_TTL, DEFAULT_CLICK_LIMIT, MAX_CLICK_LIMIT,
-            MAX_URL_LENGTH, CLEANUP_INTERVAL, STORAGE_FILE);
+            MAX_URL_LENGTH, CLEANUP_INTERVAL, STORAGE_FILE, HTTP_PORT);
 
     private ConfigKeys() {
     }

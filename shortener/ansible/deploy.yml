@@ -1,0 +1,127 @@
+---
+# Развёртывание опубликованного образа сервиса коротких ссылок на сервер с Docker Engine.
+# Идемпотентно: повторный запуск с тем же image_tag ничего не меняет (changed=0).
+#
+#   ansible-playbook deploy.yml -e image_tag=1.2.3
+#
+# Учётные данные реестра берутся из переменных окружения REGISTRY_USERNAME / REGISTRY_PASSWORD
+# и нужны только когда образа с этим тегом ещё нет на сервере.
+- name: Deploy shortener container
+  hosts: app
+  become: "{{ ansible_user != 'root' }}"
+  gather_facts: true
+
+  vars:
+    app_name: shortener
+    app_image_repository: ghcr.io/dverkask/mephi-java/shortener
+    app_image: "{{ app_image_repository }}:{{ image_tag }}"
+    app_port: 8080
+    app_data_volume: shortener-data
+    registry_url: ghcr.io
+    registry_username: "{{ lookup('ansible.builtin.env', 'REGISTRY_USERNAME') }}"
+    registry_password: "{{ lookup('ansible.builtin.env', 'REGISTRY_PASSWORD') }}"
+
+  pre_tasks:
+    - name: Validate deployment parameters
+      ansible.builtin.assert:
+        that:
+          - image_tag is defined
+          - image_tag | length > 0
+          - image_tag != 'latest'
+        fail_msg: "Передайте неизменяемый тег образа: -e image_tag=<версия>, тег latest не допускается"
+        quiet: true
+
+  tasks:
+    - name: Install Python requests for community.docker modules
+      ansible.builtin.apt:
+        name: python3-requests
+        state: present
+        update_cache: true
+        cache_valid_time: 86400
+      when: ansible_facts['os_family'] == 'Debian'
+
+    - name: Check that Docker Engine is running
+      ansible.builtin.command:
+        cmd: docker info --format {% raw %}'{{.ServerVersion}}'{% endraw %}
+      register: docker_info
+      changed_when: false
+
+    - name: Allow application port in ufw
+      community.general.ufw:
+        rule: allow
+        port: "{{ app_port | string }}"
+        proto: tcp
+        comment: "{{ app_name }} http"
+      when: ansible_facts['os_family'] == 'Debian'
+
+    - name: Create volume for links storage
+      community.docker.docker_volume:
+        name: "{{ app_data_volume }}"
+        state: present
+
+    - name: Check whether image is already present
+      community.docker.docker_image_info:
+        name: "{{ app_image }}"
+      register: app_image_info
+
+    - name: Pull image from registry
+      when: app_image_info.images | length == 0
+      block:
+        - name: Log in to container registry
+          community.docker.docker_login:
+            registry_url: "{{ registry_url }}"
+            username: "{{ registry_username }}"
+            password: "{{ registry_password }}"
+          no_log: true
+
+        - name: Pull image {{ app_image }}
+          community.docker.docker_image_pull:
+            name: "{{ app_image_repository }}"
+            tag: "{{ image_tag }}"
+            pull: not_present
+      always:
+        - name: Log out from container registry
+          community.docker.docker_login:
+            registry_url: "{{ registry_url }}"
+            state: absent
+
+    - name: Run application container
+      community.docker.docker_container:
+        name: "{{ app_name }}"
+        image: "{{ app_image }}"
+        pull: never
+        state: started
+        restart_policy: unless-stopped
+        published_ports:
+          - "{{ app_port }}:8080"
+        volumes:
+          - "{{ app_data_volume }}:/data"
+        log_driver: json-file
+        log_options:
+          max-size: 10m
+          max-file: "3"
+      register: app_container
+
+    - name: Wait until application reports expected version
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ app_port }}/health"
+        return_content: true
+      register: app_health
+      until:
+        - app_health.status == 200
+        - app_health.json.version == image_tag
+      retries: 30
+      delay: 2
+
+    - name: Remove unused images of previous releases
+      community.docker.docker_prune:
+        images: true
+        images_filters:
+          dangling: false
+          label: org.opencontainers.image.title={{ app_name }}
+
+    - name: Show deployment result
+      ansible.builtin.debug:
+        msg: >-
+          {{ app_name }} {{ app_health.json.version }} работает на порту {{ app_port }}
+          (Docker {{ docker_info.stdout }}, контейнер {{ 'обновлён' if app_container.changed else 'без изменений' }})
