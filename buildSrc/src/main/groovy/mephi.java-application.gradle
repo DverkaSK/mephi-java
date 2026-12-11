@@ -17,6 +17,11 @@ repositories {
     mavenCentral()
 }
 
+// gradle.lockfile модуля фиксирует прямые и транзитивные зависимости; по нему Trivy проверяет их (SCA)
+configurations.matching { it.name.endsWith('ompileClasspath') || it.name.endsWith('untimeClasspath') }.configureEach {
+    resolutionStrategy.activateDependencyLocking()
+}
+
 java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(21)
@@ -30,6 +35,10 @@ tasks.withType(JavaCompile).configureEach {
 
 tasks.withType(Test).configureEach {
     useJUnitPlatform()
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+        exceptionFormat = 'full'
+    }
 }
 
 application {

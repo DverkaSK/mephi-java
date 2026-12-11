@@ -14,11 +14,13 @@ public record AppConfig(
         int maxClickLimit,
         int maxUrlLength,
         Duration cleanupInterval,
-        Optional<Path> storageFile) {
+        Optional<Path> storageFile,
+        int httpPort) {
 
     private static final int MIN_CODE_LENGTH = 4;
     private static final int MAX_CODE_LENGTH = 16;
     private static final int MIN_URL_LENGTH = 16;
+    private static final int MAX_PORT = 65_535;
 
     private static final Pattern DOMAIN = Pattern.compile("[A-Za-z0-9.-]+(:\\d{1,5})?");
 
@@ -38,6 +40,8 @@ public record AppConfig(
                 "%s не может быть меньше %s".formatted(ConfigKeys.MAX_CLICK_LIMIT, ConfigKeys.DEFAULT_CLICK_LIMIT));
         require(maxUrlLength >= MIN_URL_LENGTH,
                 "%s должен быть не меньше %d".formatted(ConfigKeys.MAX_URL_LENGTH, MIN_URL_LENGTH));
+        require(httpPort >= 0 && httpPort <= MAX_PORT,
+                "%s должен быть от 0 до %d".formatted(ConfigKeys.HTTP_PORT, MAX_PORT));
     }
 
     private static boolean isPositive(Duration duration) {

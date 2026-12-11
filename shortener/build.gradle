@@ -1,5 +1,27 @@
 plugins {
     id 'mephi.java-application'
+    id 'jacoco'
+}
+
+// Версию задаёт CI (-PappVersion=1.2.3), она попадает в манифест jar и в ответ /health
+version = providers.gradleProperty('appVersion').getOrElse('0.0.0-SNAPSHOT')
+
+sourceSets {
+    // Интеграционные тесты: HTTP-сервер + сервис + файловое хранилище в одном процессе
+    integrationTest {
+        compileClasspath += sourceSets.main.output + sourceSets.test.output
+        runtimeClasspath += sourceSets.main.output + sourceSets.test.output
+    }
+    // E2E: чёрный ящик, ходят по HTTP в запущенный контейнер и не видят код приложения
+    e2eTest {
+    }
+}
+
+configurations {
+    integrationTestImplementation.extendsFrom implementation, testImplementation
+    integrationTestRuntimeOnly.extendsFrom runtimeOnly, testRuntimeOnly
+    e2eTestImplementation.extendsFrom testImplementation
+    e2eTestRuntimeOnly.extendsFrom testRuntimeOnly
 }
 
 dependencies {
@@ -8,8 +30,49 @@ dependencies {
     testImplementation platform(libs.junit.bom)
     testImplementation libs.junit.jupiter
     testRuntimeOnly libs.junit.platform.launcher
+
+    e2eTestImplementation libs.jackson.databind
+}
+
+def integrationTest = tasks.register('integrationTest', Test) {
+    description = 'Интеграционные тесты HTTP API с файловым хранилищем'
+    group = 'verification'
+    testClassesDirs = sourceSets.integrationTest.output.classesDirs
+    classpath = sourceSets.integrationTest.runtimeClasspath
+    shouldRunAfter tasks.named('test')
+}
+
+tasks.register('e2eTest', Test) {
+    description = 'E2E-сценарии против запущенного приложения: :shortener:e2eTest -Pe2e.baseUrl=http://localhost:8080'
+    group = 'verification'
+    testClassesDirs = sourceSets.e2eTest.output.classesDirs
+    classpath = sourceSets.e2eTest.runtimeClasspath
+    systemProperty 'e2e.baseUrl', providers.gradleProperty('e2e.baseUrl').getOrElse('http://localhost:8080')
+    systemProperty 'e2e.expectedVersion', providers.gradleProperty('e2e.expectedVersion').getOrElse('')
+    // Результат зависит от внешнего сервиса, а не от входов задачи: кешировать нельзя
+    outputs.upToDateWhen { false }
+}
+
+tasks.named('jacocoTestReport', JacocoReport) {
+    dependsOn tasks.named('test'), integrationTest
+    executionData fileTree(layout.buildDirectory.dir('jacoco')).include('test.exec', 'integrationTest.exec')
+    reports {
+        html.required = true
+        xml.required = true
+    }
+}
+
+tasks.named('check') {
+    dependsOn integrationTest, tasks.named('jacocoTestReport')
 }
 
 application {
     mainClass = 'ru.mephi.shortener.ShortenerApp'
+}
+
+tasks.named('jar', Jar) {
+    manifest {
+        attributes 'Implementation-Title': project.name,
+                'Implementation-Version': project.version
+    }
 }

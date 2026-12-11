@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Короткие ссылки</title>
+<style>
+  :root { color-scheme: light dark; --accent: #2563eb; --muted: #6b7280; --line: #d1d5db; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 16px; }
+  h1 { font-size: 1.6rem; margin-bottom: .2rem; }
+  p.lead { color: var(--muted); margin-top: 0; }
+  form { display: flex; gap: 8px; flex-wrap: wrap; margin: 24px 0; }
+  input { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+  input[name=url] { flex: 1 1 320px; }
+  input[name=clickLimit] { width: 110px; }
+  button { padding: 10px 18px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font: inherit; cursor: pointer; }
+  table { width: 100%; border-collapse: collapse; font-size: .95rem; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; }
+  td.url { word-break: break-all; }
+  .error { color: #dc2626; min-height: 1.5em; }
+  .owner { color: var(--muted); font-size: .85rem; }
+  code { font-size: .9em; }
+</style>
+</head>
+<body>
+<h1>Сервис коротких ссылок</h1>
+<p class="lead">У каждой ссылки есть лимит переходов и срок жизни. Управлять ссылкой может только её владелец.</p>
+
+<form id="shorten">
+  <input name="url" type="text" placeholder="https://example.com/very/long/path" required>
+  <input name="clickLimit" type="number" min="1" placeholder="лимит">
+  <button type="submit">Сократить</button>
+</form>
+<div class="error" id="error"></div>
+
+<table>
+  <thead><tr><th>Короткая ссылка</th><th>Исходный адрес</th><th>Переходы</th><th>Статус</th></tr></thead>
+  <tbody id="links"></tbody>
+</table>
+<p class="owner" id="owner"></p>
+
+<script>
+  const ownerKey = 'shortener.owner';
+  const form = document.getElementById('shorten');
+  const errorBox = document.getElementById('error');
+
+  function headers() {
+    const owner = localStorage.getItem(ownerKey);
+    const result = { 'Content-Type': 'application/json' };
+    if (owner) result['X-User-Id'] = owner;
+    return result;
+  }
+
+  function cell(row, text, href) {
+    const td = row.insertCell();
+    if (href) {
+      const a = document.createElement('a');
+      a.href = href; a.textContent = text; a.target = '_blank'; a.rel = 'noopener';
+      td.append(a);
+    } else {
+      td.textContent = text;
+    }
+    return td;
+  }
+
+  async function refresh() {
+    const owner = localStorage.getItem(ownerKey);
+    document.getElementById('owner').textContent = owner ? 'Ваш UUID владельца: ' + owner : '';
+    if (!owner) return;
+    const response = await fetch('/api/links', { headers: headers() });
+    if (!response.ok) return;
+    const body = document.getElementById('links');
+    body.replaceChildren();
+    for (const link of await response.json()) {
+      const row = body.insertRow();
+      cell(row, link.shortUrl, link.shortUrl);
+      cell(row, link.originalUrl).className = 'url';
+      cell(row, link.clickCount + ' из ' + link.clickLimit);
+      cell(row, link.status === 'ACTIVE' ? 'активна' : 'лимит исчерпан');
+    }
+  }
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    errorBox.textContent = '';
+    const data = new FormData(form);
+    const payload = { url: data.get('url') };
+    if (data.get('clickLimit')) payload.clickLimit = Number(data.get('clickLimit'));
+    const response = await fetch('/api/links', { method: 'POST', headers: headers(), body: JSON.stringify(payload) });
+    const result = await response.json();
+    if (!response.ok) {
+      errorBox.textContent = result.error;
+      return;
+    }
+    localStorage.setItem(ownerKey, response.headers.get('X-User-Id'));
+    form.reset();
+    refresh();
+  });
+
+  window.addEventListener('focus', refresh);
+  refresh();
+</script>
+</body>
+</html>

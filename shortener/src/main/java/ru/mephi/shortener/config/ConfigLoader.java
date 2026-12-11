@@ -37,7 +37,8 @@ public final class ConfigLoader {
                 intValue(properties, ConfigKeys.MAX_CLICK_LIMIT),
                 intValue(properties, ConfigKeys.MAX_URL_LENGTH),
                 durationValue(properties, ConfigKeys.CLEANUP_INTERVAL),
-                storagePath(properties.getProperty(ConfigKeys.STORAGE_FILE, "")));
+                storagePath(properties.getProperty(ConfigKeys.STORAGE_FILE, "")),
+                intValue(properties, ConfigKeys.HTTP_PORT));
     }
 
     private static Properties readDefaults() {

@@ -1,0 +1,11 @@
+**/.gradle
+**/build
+**/out
+**/*.iml
+.git
+.github
+.idea
+*/src
+!shortener/src/main
+!buildSrc/src
+shortener/ansible
